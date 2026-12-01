@@ -137,6 +137,9 @@ npm run validate -- --min-corridors 3 --out validation-reports
 # Check configuration and the buyer balance only, move no funds
 npm run validate -- --preflight-only
 
+# Finish the release of an order a previous run left funded (nothing new is created or published)
+npm run validate -- --resume-order ord_xxx
+
 # Escrow only (the scope the validator verifies): stop after the release, skip the BlindPay
 # payout (steps 7-9). No BlindPay credentials, and the seller needs no KYC or bank account.
 # The corridor is only a label, and without --corridor one run uses the first seller.
