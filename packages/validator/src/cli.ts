@@ -2,7 +2,7 @@
 /**
  * Live Production Validation Framework — CLI (issue #315).
  *
- *   npm run validate -- [--corridor MX] [--preflight-only | --escrow-only] [--out reports/] [--trigger schedule] [--min-corridors 3]
+ *   npm run validate -- [--corridor MX] [--preflight-only | --escrow-only | --resume-order ord_xxx] [--out reports/] [--trigger schedule] [--min-corridors 3]
  *
  * Runs the escrow → fiat scenario once per configured corridor (or only the one
  * given), one after another, and exits non-zero if any run failed or if fewer
@@ -27,6 +27,8 @@ interface CliArgs {
     corridor?: string;
     preflightOnly: boolean;
     escrowOnly: boolean;
+    /** Finish the release of an order a previous run left funded (no new escrow, nothing published) */
+    resumeOrder?: string;
     out?: string;
     trigger: RunReport['trigger'];
     minCorridors: number;
@@ -47,10 +49,18 @@ function parseArgs(argv: string[]): CliArgs {
     if (preflightOnly && escrowOnly) throw new ConfigError('--preflight-only and --escrow-only are mutually exclusive');
     // An escrow-only run never reaches BlindPay, so it can't produce a receipt
     if (escrowOnly && minCorridors > 0) throw new ConfigError('--escrow-only cannot be combined with --min-corridors');
+    const resumeOrder = value('--resume-order');
+    if (resumeOrder !== undefined && !/^ord_[A-Za-z0-9]+$/.test(resumeOrder)) {
+        throw new ConfigError('--resume-order needs an order id such as ord_xxx');
+    }
+    if (resumeOrder && (preflightOnly || minCorridors > 0)) {
+        throw new ConfigError('--resume-order cannot be combined with --preflight-only or --min-corridors');
+    }
     return {
         corridor: value('--corridor'),
         preflightOnly,
         escrowOnly,
+        resumeOrder,
         out: value('--out'),
         trigger,
         minCorridors,
@@ -63,6 +73,8 @@ function parseArgs(argv: string[]): CliArgs {
  * #312) with a seller who has no approved KYC or bank account yet.
  */
 function selectSteps(args: CliArgs): typeof ESCROW_TO_FIAT_SCENARIO {
+    // Resuming skips everything that created the escrow: only sign-in and the release sequence run
+    if (args.resumeOrder) return ESCROW_TO_FIAT_SCENARIO.filter((step) => ['authenticate', 'escrow_release'].includes(step.name));
     if (args.preflightOnly) return ESCROW_TO_FIAT_SCENARIO.slice(0, 1);
     if (args.escrowOnly) {
         const releaseIndex = ESCROW_TO_FIAT_SCENARIO.findIndex((step) => step.name === 'escrow_release');
@@ -96,6 +108,7 @@ async function runOnce(config: ValidationConfig, sellerIndex: number, args: CliA
         confirmPollIntervalMs: config.confirmPollIntervalMs,
         sleep: (ms) => sleep(ms).then(() => undefined),
         now: () => Date.now(),
+        orderId: args.resumeOrder,
     };
     const steps = selectSteps(args);
     const report = await runScenario(steps, ctx, {
@@ -119,7 +132,7 @@ async function runOnce(config: ValidationConfig, sellerIndex: number, args: CliA
 
 async function main(): Promise<number> {
     const args = parseArgs(process.argv.slice(2));
-    const config = loadConfig(process.env, { escrowOnly: args.escrowOnly });
+    const config = loadConfig(process.env, { escrowOnly: args.escrowOnly || Boolean(args.resumeOrder) });
 
     // An escrow-only run proves OfferHub's own flow, not a bank corridor: one escrow is enough,
     // so without --corridor it uses the first configured seller instead of one run per seller
@@ -127,13 +140,14 @@ async function main(): Promise<number> {
         .map((s, i) => ({ corridor: s.corridor, i }))
         .filter((s) => !args.corridor || s.corridor === args.corridor)
         .map((s) => s.i)
-        .slice(0, args.escrowOnly && !args.corridor ? 1 : undefined);
+        .slice(0, (args.escrowOnly || args.resumeOrder) && !args.corridor ? 1 : undefined);
     if (indexes.length === 0) throw new ConfigError(`No seller configured for corridor ${args.corridor}`);
 
     const reporters: Reporter[] = [new ConsoleReporter()];
     if (args.out) reporters.push(new JsonFileReporter(args.out));
-    // Preflight-only runs move nothing and aren't results worth publishing
-    if (config.publishToken && !args.preflightOnly) reporters.push(new ApiReporter(config.apiUrl, config.publishToken));
+    // Preflight-only runs move nothing, and a resumed release is a recovery, not a validation result
+    if (args.resumeOrder) console.log(`Resuming the release of ${args.resumeOrder}: this run is not published`);
+    else if (config.publishToken && !args.preflightOnly) reporters.push(new ApiReporter(config.apiUrl, config.publishToken));
     else if (!args.preflightOnly) console.warn('VALIDATION_PUBLISH_TOKEN is not set: results will not be published to the stats endpoint');
 
     if (!args.preflightOnly && args.minCorridors > indexes.length) {
